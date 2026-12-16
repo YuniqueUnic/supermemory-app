@@ -19,12 +19,18 @@ const TOKEN_URL = "https://auth.example/oauth2/token";
 const SUPERMEMORY = "https://api.supermemory.example";
 const PUBLIC = "https://relay.example";
 
-async function harness(options: { mode: "manual" | "app"; destinationsApiStatus?: number }) {
+async function harness(options: {
+  mode: "manual" | "app";
+  destinationsApiStatus?: number;
+  /** Photon has seen this create before: it answers with the destination an earlier run made at this key. */
+  replayedKey?: string;
+}) {
   const dataKey = randomBytes(32);
   const store = openStore(":memory:");
   // `revoked`: uninstalled in Photon — the credential and any token it issued stop working.
   const state = { revoked: false, supermemoryStatus: 200 };
   const { privateKey } = await generateKeyPair("ES256", { extractable: true });
+  const rotatedSecret = newWebhookSecret();
 
   const photon = fakeFetch({
     [`POST ${API}/v1/installation-requests/redeem`]: () =>
@@ -41,10 +47,17 @@ async function harness(options: { mode: "manual" | "app"; destinationsApiStatus?
         : json({ code: "UNAUTHORIZED" }, 401),
     [`GET ${API}/v1/organizations/${ORG_ID}/projects`]: () =>
       json({ projects: [{ projectId: PROJECT_ID, organizationId: ORG_ID, name: "Test Project", deletedAt: null }] }),
-    [`POST ${API}/v1/projects/${PROJECT_ID}/webhooks/destinations`]: () =>
-      options.destinationsApiStatus && options.destinationsApiStatus >= 400
-        ? json({ code: "FORBIDDEN", title: "Forbidden" }, options.destinationsApiStatus)
-        : json({ id: "pho_whd_1", projectId: PROJECT_ID, url: "x", signingSecret: newWebhookSecret() }, 201),
+    [`POST ${API}/v1/projects/${PROJECT_ID}/webhooks/destinations`]: async (request) => {
+      if (options.destinationsApiStatus && options.destinationsApiStatus >= 400) {
+        return json({ code: "FORBIDDEN", title: "Forbidden" }, options.destinationsApiStatus);
+      }
+      const { url } = (await request.json()) as { url: string };
+      return options.replayedKey
+        ? json({ id: "pho_whd_1", projectId: PROJECT_ID, url: `${PUBLIC}/webhooks/photon/${options.replayedKey}`, signingSecret: null }, 201)
+        : json({ id: "pho_whd_1", projectId: PROJECT_ID, url, signingSecret: newWebhookSecret() }, 201);
+    },
+    [`POST ${API}/v1/projects/${PROJECT_ID}/webhooks/destinations/pho_whd_1/secret-rotations`]: () =>
+      json({ signingSecret: rotatedSecret, previousSecretExpiresAt: "t" }),
   });
   const supermemory = fakeFetch({
     [`POST ${SUPERMEMORY}/ns/`]: () =>
@@ -107,7 +120,7 @@ async function harness(options: { mode: "manual" | "app"; destinationsApiStatus?
     return app.request(`/webhooks/photon/${key}`, { method: "POST", body, headers: signedHeaders(secret, body, { id }) });
   }
 
-  return { app, store, state, photon, supermemory, worker, installations, install, deliver, manualSecret };
+  return { app, store, state, photon, supermemory, worker, installations, install, deliver, manualSecret, rotatedSecret };
 }
 
 describe("manual mode, end to end", () => {
@@ -224,5 +237,19 @@ describe("app mode", () => {
       webhookApiVersion: "2026-07-01",
     });
     expect(() => resolved.resolve(destination!.key)).toThrow(); // sealed with another key
+  });
+
+  it("stores a replayed create under its first key, with a rotated secret", async () => {
+    const h = await harness({ mode: "app", destinationsApiStatus: 201, replayedKey: "first-run-key" });
+    const { cookie, installState } = await h.install();
+    await h.app.request(`/callback?code=c1&state=${installState}`, { headers: { cookie } });
+
+    const [destination] = h.store.destinationsFor("pho_ain_1");
+    expect(destination).toMatchObject({ key: "first-run-key", destination_id: "pho_whd_1" });
+    const rotation = h.photon.calls.find((c) => c.url.endsWith("/secret-rotations"))!;
+    expect(JSON.parse(rotation.body)).toEqual({ overlapSeconds: 0 });
+
+    const body = JSON.stringify(messageReceived());
+    expect((await h.deliver(h.rotatedSecret, "first-run-key", body, "msg_replayed")).status).toBe(202);
   });
 });

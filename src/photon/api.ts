@@ -16,7 +16,8 @@ export interface CreatedWebhookDestination {
   id: string;
   projectId: string;
   url: string;
-  signingSecret: string;
+  /** Shown once: null when Photon answers a create it has already seen as an idempotent replay. */
+  signingSecret: string | null;
 }
 
 /** The few Photon API calls this App makes, each with the App's bearer token. */
@@ -72,6 +73,25 @@ export function createPhotonApi(options: { apiOrigin: string; fetch?: Fetch }) {
           method: "POST",
           headers: { ...auth(token), "content-type": "application/json", "idempotency-key": idempotencyKey },
           body: JSON.stringify({ ...input, enabledEvents: ["message.received"] }),
+        },
+      );
+    },
+
+    /**
+     * A new signing secret for a destination, the previous one revoked at once. Null on an
+     * idempotent replay, like create's.
+     */
+    rotateWebhookSigningSecret(token: string, projectId: string, destinationId: string, idempotencyKey: string) {
+      return photonJson<{ signingSecret: string | null }>(
+        fetchImpl,
+        "Rotate webhook signing secret",
+        url(
+          `/v1/projects/${encodeURIComponent(projectId)}/webhooks/destinations/${encodeURIComponent(destinationId)}/secret-rotations`,
+        ),
+        {
+          method: "POST",
+          headers: { ...auth(token), "content-type": "application/json", "idempotency-key": idempotencyKey },
+          body: JSON.stringify({ overlapSeconds: 0 }),
         },
       );
     },

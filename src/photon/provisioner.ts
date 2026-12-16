@@ -4,6 +4,11 @@ import type { InstallationRow, Store } from "../db.ts";
 import type { PhotonApi } from "./api.ts";
 import { PhotonError } from "./http.ts";
 
+/** The key in a destination URL this App made, `…/webhooks/photon/<key>`. */
+function keyIn(destinationUrl: string): string | undefined {
+  return /\/webhooks\/photon\/([^/?#]+)$/.exec(destinationUrl)?.[1];
+}
+
 /** Where a webhook arriving at `/webhooks/photon/:key` came from, and how to check it. */
 export interface ResolvedDestination {
   organizationId: string;
@@ -109,13 +114,20 @@ export function createAppProvisioner(options: {
             // One destination per installation and project, even if this runs twice.
             `supermemory:${installation.installation_id}:${project.projectId}`,
           );
+          // A run after one that created the destination but failed before storing it gets a
+          // replay: the first destination, at the first run's URL, and no secret. Keep the key
+          // its URL carries, and mint a secret, since the first one was never kept.
+          const secret =
+            created.signingSecret ??
+            (await api.rotateWebhookSigningSecret(token, project.projectId, created.id, randomToken(18))).signingSecret;
+          if (!secret) throw new Error("Photon returned no signing secret for the destination; the next check tries again.");
           store.insertDestination({
-            key,
+            key: keyIn(created.url) ?? key,
             organization_id: organizationId,
             project_id: project.projectId,
             installation_id: installation.installation_id,
             destination_id: created.id,
-            secret_sealed: seal(dataKey, created.signingSecret),
+            secret_sealed: seal(dataKey, secret),
           });
           outcomes.push({ projectId: project.projectId, projectName: project.name, result: "created" });
         } catch (error) {
