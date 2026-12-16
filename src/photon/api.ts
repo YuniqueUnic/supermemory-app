@@ -59,13 +59,13 @@ export function createPhotonApi(options: { apiOrigin: string; fetch?: Fetch }) {
      * and Photon accepting an App's token on this route, which it does not yet
      * (ENG-4010).
      */
-    createWebhookDestination(
+    async createWebhookDestination(
       token: string,
       projectId: string,
       input: { name: string; url: string; apiVersion: string; description?: string },
       idempotencyKey: string,
     ) {
-      return photonJson<CreatedWebhookDestination>(
+      const created = await photonJson<CreatedWebhookDestination>(
         fetchImpl,
         "Create webhook destination",
         url(`/v1/projects/${encodeURIComponent(projectId)}/webhooks/destinations`),
@@ -75,6 +75,10 @@ export function createPhotonApi(options: { apiOrigin: string; fetch?: Fetch }) {
           body: JSON.stringify({ ...input, enabledEvents: ["message.received"] }),
         },
       );
+      if (typeof created.id !== "string" || created.id === "") {
+        throw new Error("Photon's created webhook destination has no `id`.");
+      }
+      return created;
     },
 
     /**

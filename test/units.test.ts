@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { decodeJwt, decodeProtectedHeader, exportPKCS8, generateKeyPair } from "jose";
 import { describe, expect, it } from "vitest";
 import { open, seal } from "../src/crypto.ts";
+import { createPhotonApi } from "../src/photon/api.ts";
 import { createAssertionSigner } from "../src/photon/assertion.ts";
 import { createInstallationClient } from "../src/photon/installations.ts";
 import { createTokenSource, TokenError } from "../src/photon/token.ts";
@@ -162,5 +163,13 @@ describe("retry backoff", () => {
   it("doubles from 30 seconds and stops at an hour", () => {
     expect([0, 1, 2].map(backoffMs)).toEqual([30_000, 60_000, 120_000]);
     expect(backoffMs(20)).toBe(3_600_000);
+  });
+});
+
+describe("webhook destination create", () => {
+  it("fails on an answer without an id, rather than rotating a secret for `undefined`", async () => {
+    const { fetch } = fakeFetch({ "POST https://api.example/": () => json({ projectId: PROJECT_ID, url: "https://relay.example/x", signingSecret: "s" }, 201) });
+    const api = createPhotonApi({ apiOrigin: "https://api.example", fetch });
+    await expect(api.createWebhookDestination("t", PROJECT_ID, { name: "n", url: "u", apiVersion: "2026-07-01" }, "k")).rejects.toThrow(/no `id`/);
   });
 });
