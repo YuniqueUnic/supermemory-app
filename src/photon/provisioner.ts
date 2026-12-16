@@ -114,7 +114,7 @@ export function createAppProvisioner(options: {
             organization_id: organizationId,
             project_id: project.projectId,
             installation_id: installation.installation_id,
-            destination_id: created.destination.destinationId,
+            destination_id: created.id,
             secret_sealed: seal(dataKey, created.signingSecret),
           });
           outcomes.push({ projectId: project.projectId, projectName: project.name, result: "created" });

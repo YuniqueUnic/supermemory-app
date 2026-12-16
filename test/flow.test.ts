@@ -44,7 +44,7 @@ async function harness(options: { mode: "manual" | "app"; destinationsApiStatus?
     [`POST ${API}/v1/projects/${PROJECT_ID}/webhooks/destinations`]: () =>
       options.destinationsApiStatus && options.destinationsApiStatus >= 400
         ? json({ code: "FORBIDDEN", title: "Forbidden" }, options.destinationsApiStatus)
-        : json({ destination: { destinationId: "pho_whd_1", projectId: PROJECT_ID, url: "x" }, signingSecret: newWebhookSecret() }, 201),
+        : json({ id: "pho_whd_1", projectId: PROJECT_ID, url: "x", signingSecret: newWebhookSecret() }, 201),
   });
   const supermemory = fakeFetch({
     [`POST ${SUPERMEMORY}/ns/`]: () =>

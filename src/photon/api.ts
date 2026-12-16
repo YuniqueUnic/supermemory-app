@@ -13,7 +13,9 @@ export interface Project {
 }
 
 export interface CreatedWebhookDestination {
-  destination: { destinationId: string; projectId: string; url: string };
+  id: string;
+  projectId: string;
+  url: string;
   signingSecret: string;
 }
 
