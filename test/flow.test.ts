@@ -30,6 +30,14 @@ async function harness(options: {
   idempotent?: boolean;
   /** The public base URL the provisioner is given. */
   publicBaseUrl?: string;
+  /** Photon makes the first create but its answer never arrives (the App sees a 503). */
+  loseFirstCreate?: boolean;
+  /** A replay leaves `signingSecret` out instead of sending null. */
+  replayOmitsSecret?: boolean;
+  /** A fresh create answers with this URL instead of the one the App sent. */
+  createdUrl?: string;
+  /** How long the App waits for one Photon call. */
+  photonTimeoutMs?: number;
 }) {
   const dataKey = randomBytes(32);
   const store = openStore(":memory:");
@@ -42,6 +50,11 @@ async function harness(options: {
     first: undefined as { url: string; signingSecret: string } | undefined,
     /** The secret Photon honors: a rotation revokes the one before it. */
     liveSecret: undefined as string | undefined,
+    /** Create bodies by idempotency key, to refuse a reused key with another body like Photon does. */
+    createBodies: new Map<string, string>(),
+    /** While set, a create waits for it, or for the App to give up on the call. */
+    createGate: undefined as Promise<void> | undefined,
+    lostOnce: false,
   };
   const { privateKey } = await generateKeyPair("ES256", { extractable: true });
   const rotatedSecret = newWebhookSecret();
@@ -65,14 +78,30 @@ async function harness(options: {
       if (state.destinationsApiStatus && state.destinationsApiStatus >= 400) {
         return json({ code: "FORBIDDEN", title: "Forbidden" }, state.destinationsApiStatus);
       }
-      const { url } = (await request.json()) as { url: string };
+      if (state.createGate) {
+        const aborted = new Promise<never>((_, reject) =>
+          request.signal.addEventListener("abort", () => reject(request.signal.reason)),
+        );
+        await Promise.race([state.createGate, aborted]);
+      }
+      const body = await request.text();
+      const { url } = JSON.parse(body) as { url: string };
+      const idempotencyKey = request.headers.get("idempotency-key")!;
+      const seen = state.createBodies.get(idempotencyKey);
+      if (seen !== undefined && seen !== body) return json({ code: "IDEMPOTENCY_KEY_REUSED" }, 422);
+      state.createBodies.set(idempotencyKey, body);
       const replayedUrl = options.replayedUrl ?? (options.replayedKey && `${PUBLIC}/webhooks/photon/${options.replayedKey}`);
       if (replayedUrl || (options.idempotent && state.first)) {
-        return json({ id: "pho_whd_1", projectId: PROJECT_ID, url: replayedUrl || state.first!.url, signingSecret: null }, 201);
+        const replay = { id: "pho_whd_1", projectId: PROJECT_ID, url: replayedUrl || state.first!.url };
+        return json(options.replayOmitsSecret ? replay : { ...replay, signingSecret: null }, 201);
       }
-      state.first = { url, signingSecret: newWebhookSecret() };
+      state.first = { url: options.createdUrl ?? url, signingSecret: newWebhookSecret() };
       state.liveSecret = state.first.signingSecret;
-      return json({ id: "pho_whd_1", projectId: PROJECT_ID, url, signingSecret: state.first.signingSecret }, 201);
+      if (options.loseFirstCreate && state.createBodies.size === 1 && !state.lostOnce) {
+        state.lostOnce = true;
+        return json({ code: "UNAVAILABLE" }, 503);
+      }
+      return json({ id: "pho_whd_1", projectId: PROJECT_ID, url: state.first.url, signingSecret: state.first.signingSecret }, 201);
     },
     [`POST ${API}/v1/projects/${PROJECT_ID}/webhooks/destinations/pho_whd_1/secret-rotations`]: () => {
       state.liveSecret = rotatedSecret;
@@ -88,7 +117,7 @@ async function harness(options: {
   const manual: Record<string, ManualDestination> = {
     "test-destination": { organizationId: ORG_ID, projectId: PROJECT_ID, secret: manualSecret },
   };
-  const api = createPhotonApi({ apiOrigin: API, fetch: photon.fetch });
+  const api = createPhotonApi({ apiOrigin: API, fetch: photon.fetch, timeoutMs: options.photonTimeoutMs });
   const provisioner =
     options.mode === "app"
       ? createAppProvisioner({ store, api, dataKey, publicBaseUrl: options.publicBaseUrl ?? PUBLIC, webhookApiVersion: "2026-07-01" })
@@ -233,7 +262,7 @@ describe("app mode", () => {
     expect(page).toContain("ENG-4010");
     const create = h.photon.calls.find((c) => c.url.endsWith("/webhooks/destinations"))!;
     expect(create.headers.get("authorization")).toBe("Bearer app-token");
-    expect(create.headers.get("idempotency-key")).toBe(`supermemory:pho_ain_1:${PROJECT_ID}`);
+    expect(create.headers.get("idempotency-key")).toBe(`supermemory:pho_ain_1:${PROJECT_ID}:${PUBLIC}`);
     expect(JSON.parse(create.body)).toMatchObject({ enabledEvents: ["message.received"], apiVersion: "2026-07-01" });
     expect(h.store.destinationsFor("pho_ain_1")).toHaveLength(0);
   });
@@ -315,5 +344,82 @@ describe("app mode", () => {
     expect(h.photon.calls.some((c) => c.url.endsWith("/secret-rotations"))).toBe(false);
     const body = JSON.stringify(messageReceived());
     expect((await h.deliver(h.state.liveSecret!, destination!.key, body, "msg_overlap")).status).toBe(202);
+  });
+
+  it("answers a create whose response was lost with a replay, not IDEMPOTENCY_KEY_REUSED", async () => {
+    const h = await harness({ mode: "app", idempotent: true, loseFirstCreate: true });
+    const { cookie, installState } = await h.install();
+    await h.app.request(`/callback?code=c1&state=${installState}`, { headers: { cookie } });
+    expect(h.store.destinationsFor("pho_ain_1")).toHaveLength(0);
+
+    await h.installations.checkAll();
+
+    const creates = h.photon.calls.filter((c) => c.url.endsWith("/webhooks/destinations"));
+    expect(creates).toHaveLength(2);
+    // The same body under the same key, so Photon replays instead of refusing.
+    expect(creates[1]!.body).toBe(creates[0]!.body);
+    const [destination] = h.store.destinationsFor("pho_ain_1");
+    expect(destination!.key).toBe(h.state.first!.url.split("/").at(-1));
+    const body = JSON.stringify(messageReceived());
+    expect((await h.deliver(h.state.liveSecret!, destination!.key, body, "msg_lost")).status).toBe(202);
+  });
+
+  it("treats a replay without a signingSecret field like a null one", async () => {
+    const h = await harness({ mode: "app", replayedKey: "first-run-key", replayOmitsSecret: true });
+    const { cookie, installState } = await h.install();
+    await h.app.request(`/callback?code=c1&state=${installState}`, { headers: { cookie } });
+
+    expect(h.store.destinationsFor("pho_ain_1")[0]).toMatchObject({ key: "first-run-key" });
+    const body = JSON.stringify(messageReceived());
+    expect((await h.deliver(h.rotatedSecret, "first-run-key", body, "msg_no_field")).status).toBe(202);
+  });
+
+  it("keeps a fresh create's secret even when Photon answers with another URL", async () => {
+    const h = await harness({ mode: "app", createdUrl: "https://elsewhere.example/webhooks/photon/rewritten-key" });
+    const { cookie, installState } = await h.install();
+    await h.app.request(`/callback?code=c1&state=${installState}`, { headers: { cookie } });
+
+    // Stored under the key Photon delivers to, with the secret it showed once; nothing rotated.
+    expect(h.store.destinationsFor("pho_ain_1")[0]).toMatchObject({ key: "rewritten-key" });
+    expect(h.photon.calls.some((c) => c.url.endsWith("/secret-rotations"))).toBe(false);
+  });
+
+  it("stores nothing for an installation removed while its destination was being created", async () => {
+    const h = await harness({ mode: "app", destinationsApiStatus: 403 });
+    const { cookie, installState } = await h.install();
+    await h.app.request(`/callback?code=c1&state=${installState}`, { headers: { cookie } });
+    h.state.destinationsApiStatus = undefined;
+
+    let answer!: () => void;
+    h.state.createGate = new Promise((resolve) => (answer = resolve));
+    const installation = h.store.getInstallation("pho_ain_1")!;
+    const provisioning = h.provisioner.ensure(installation, "app-token");
+    await expect.poll(() => h.photon.calls.filter((c) => c.url.endsWith("/webhooks/destinations")).length).toBe(2);
+
+    // Uninstalled while the create is in flight: release waits for the run, then the run finds
+    // the installation gone.
+    h.store.setInstallationStatus("pho_ain_1", "inactive", "uninstalled");
+    const releasing = h.provisioner.release(installation);
+    answer();
+    const [outcome] = await Promise.all([provisioning, releasing]);
+
+    expect(outcome.projects[0]).toMatchObject({ result: "error" });
+    expect(h.store.destinationsFor("pho_ain_1")).toHaveLength(0);
+  });
+
+  it("gives up on a Photon call that never answers, and the next run still gets its turn", async () => {
+    const h = await harness({ mode: "app", destinationsApiStatus: 403, photonTimeoutMs: 50 });
+    const { cookie, installState } = await h.install();
+    await h.app.request(`/callback?code=c1&state=${installState}`, { headers: { cookie } });
+    h.state.destinationsApiStatus = undefined;
+    h.state.createGate = new Promise(() => {});
+
+    const installation = h.store.getInstallation("pho_ain_1")!;
+    const stuck = await h.provisioner.ensure(installation, "app-token");
+    expect(stuck.projects[0]).toMatchObject({ result: "error" });
+
+    h.state.createGate = undefined;
+    const next = await h.provisioner.ensure(installation, "app-token");
+    expect(next.projects[0]).toMatchObject({ result: "created" });
   });
 });

@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type { ManualDestination } from "../config.ts";
 import { open, randomToken, seal } from "../crypto.ts";
 import type { InstallationRow, Store } from "../db.ts";
@@ -7,6 +8,19 @@ import { PhotonError } from "./http.ts";
 /** The key in a destination URL this App made, `…/webhooks/photon/<key>`. */
 function keyIn(destinationUrl: string): string | undefined {
   return /\/webhooks\/photon\/([^/?#]+)$/.exec(destinationUrl)?.[1];
+}
+
+/**
+ * The key in the URL of an installation's destination in one project. Photon fingerprints the
+ * whole create body, URL included, so a second create under the same idempotency key must send
+ * the same URL to be answered as a replay instead of `422 IDEMPOTENCY_KEY_REUSED`. Deriving the
+ * key from the data key keeps the URL the same across runs and still unguessable.
+ */
+function destinationKey(dataKey: Buffer, installationId: string, projectId: string): string {
+  return createHmac("sha256", dataKey)
+    .update(`webhook-destination-key:${installationId}:${projectId}`)
+    .digest("base64url")
+    .slice(0, 24);
 }
 
 /** The origin of a URL, or undefined when it doesn't parse. */
@@ -66,7 +80,7 @@ export interface WebhookProvisioner {
   /** After install, and on each health check while the installation is active. */
   ensure(installation: InstallationRow, token: string): Promise<ProvisionReport>;
   /** Once an installation is gone: stop accepting its webhooks. */
-  release(installation: InstallationRow): void;
+  release(installation: InstallationRow): Promise<void>;
 }
 
 /** Destinations someone created by hand in Photon's Webhooks page, from config. */
@@ -85,7 +99,7 @@ export function createManualProvisioner(destinations: Record<string, ManualDesti
         projects: mine.map((d) => ({ projectId: d.projectId, projectName: d.projectId, result: "existing" })),
       };
     },
-    release() {},
+    async release() {},
   };
 }
 
@@ -107,6 +121,7 @@ export function createAppProvisioner(options: {
   // The install callback and the periodic check can reach the same installation at once. A
   // replayed create rotates the secret and revokes the one the other run just stored, so
   // `ensure` runs one at a time per installation; the later run then sees `have` and skips.
+  // `release` takes the same turn, so an uninstall never lands in the middle of a run.
   const oneAtATime = createSerializer();
 
   async function provision(installation: InstallationRow, token: string): Promise<ProvisionReport> {
@@ -123,7 +138,7 @@ export function createAppProvisioner(options: {
         outcomes.push({ projectId: project.projectId, projectName: project.name, result: "existing" });
         continue;
       }
-      const key = randomToken(18);
+      const key = destinationKey(dataKey, installation.installation_id, project.projectId);
       try {
         const created = await api.createWebhookDestination(
           token,
@@ -134,30 +149,37 @@ export function createAppProvisioner(options: {
             url: new URL(`/webhooks/photon/${key}`, options.publicBaseUrl).href,
             apiVersion: options.webhookApiVersion,
           },
-          // One destination per installation and project, even if this runs twice.
-          `supermemory:${installation.installation_id}:${project.projectId}`,
+          // One destination per installation, project and public origin, even if this runs twice.
+          // A new origin is a new body, which Photon would refuse under the old key.
+          `supermemory:${installation.installation_id}:${project.projectId}:${publicOrigin}`,
         );
         // A run after one that created the destination but failed before storing it gets a
-        // replay: the first destination, at the first run's URL, and no secret. Its URL carries
-        // the key to store, so this run's own key is never right for it. The first secret was
-        // never kept, so mint one.
-        const replayed = created.signingSecret === null;
+        // replay: the same destination and no secret. The first secret was never kept, so mint
+        // one. A missing secret counts as a replay too.
+        const replayed = created.signingSecret == null;
         const urlKey = keyIn(created.url);
-        if (replayed && !urlKey) {
-          throw new Error(`Photon replayed a destination whose URL (${created.url}) isn't one this App made.`);
-        }
-        if (originOf(created.url) !== publicOrigin) {
-          throw new Error(
-            `The destination Photon returned points at ${created.url}, not at ${publicOrigin}. ` +
-              "The public URL changed since it was created; remove that destination in Photon.",
-          );
+        if (replayed) {
+          if (!urlKey) {
+            throw new Error(`Photon replayed a destination whose URL (${created.url}) isn't one this App made.`);
+          }
+          if (originOf(created.url) !== publicOrigin) {
+            throw new Error(
+              `Photon replayed a destination at ${created.url}, not at ${publicOrigin}; ` +
+                "remove it in Photon, and the next check creates one at the public URL.",
+            );
+          }
         }
         const secret =
           created.signingSecret ??
           (await api.rotateWebhookSigningSecret(token, project.projectId, created.id, randomToken(18))).signingSecret;
         if (!secret) throw new Error("Photon returned no signing secret for the destination; the next check tries again.");
+        if (store.getInstallation(installation.installation_id)?.status !== "active") {
+          throw new Error("The installation was removed while its destination was being created.");
+        }
+        // Photon delivers to the URL it stored, so prefer the key in it; on a fresh create
+        // that is the URL this run sent unless Photon rewrote it.
         store.insertDestination({
-          key: replayed ? urlKey! : key,
+          key: urlKey ?? key,
           organization_id: organizationId,
           project_id: project.projectId,
           installation_id: installation.installation_id,
@@ -198,11 +220,12 @@ export function createAppProvisioner(options: {
 
     ensure: (installation, token) => oneAtATime(installation.installation_id, () => provision(installation, token)),
 
-    release(installation) {
-      // The App's token is revoked by now, so Photon's destinations can't be
-      // deleted from here; forgetting them makes this service refuse their
-      // webhooks. Removing them in Photon is part of the ENG-4010 ask.
-      for (const row of store.destinationsFor(installation.installation_id)) store.deleteDestination(row.key);
-    },
+    release: (installation) =>
+      oneAtATime(installation.installation_id, async () => {
+        // The App's token is revoked by now, so Photon's destinations can't be
+        // deleted from here; forgetting them makes this service refuse their
+        // webhooks. Removing them in Photon is part of the ENG-4010 ask.
+        for (const row of store.destinationsFor(installation.installation_id)) store.deleteDestination(row.key);
+      }),
   };
 }

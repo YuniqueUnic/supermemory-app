@@ -61,7 +61,7 @@ export function createInstallationService(options: {
         tokens.forget(row.client_id);
         store.setInstallationStatus(row.installation_id, "inactive", describe(error));
         if (row.status === "active") {
-          provisioner.release(row);
+          await provisioner.release(row);
           log(`installation ${row.installation_id}: now inactive (${describe(error)})`);
         }
         return { result: { status: "inactive", detail: describe(error) } };

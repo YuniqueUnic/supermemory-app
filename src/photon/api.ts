@@ -20,9 +20,18 @@ export interface CreatedWebhookDestination {
   signingSecret: string | null;
 }
 
+/**
+ * How long one Photon call may take. Provisioning runs one task at a time per installation,
+ * so a call that never answers would hold that installation's queue forever.
+ */
+const DEFAULT_TIMEOUT_MS = 30_000;
+
 /** The few Photon API calls this App makes, each with the App's bearer token. */
-export function createPhotonApi(options: { apiOrigin: string; fetch?: Fetch }) {
-  const fetchImpl = options.fetch ?? fetch;
+export function createPhotonApi(options: { apiOrigin: string; fetch?: Fetch; timeoutMs?: number }) {
+  const baseFetch = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const fetchImpl: Fetch = (input, init) =>
+    baseFetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) });
   const url = (path: string) => new URL(path, options.apiOrigin).href;
   const auth = (token: string) => ({ authorization: `Bearer ${token}` });
 
