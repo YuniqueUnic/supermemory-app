@@ -12,8 +12,8 @@ importers:
         specifier: 2.1.5
         version: 2.1.5(hono@4.13.13)
       '@photon-hq/auth-api':
-        specifier: 0.0.0-staging.65
-        version: 0.0.0-staging.65(hono@4.13.13)
+        specifier: 0.1.3
+        version: 0.1.3(hono@4.13.13)
       hono:
         specifier: 4.13.13
         version: 4.13.13
@@ -55,8 +55,8 @@ packages:
   '@oxc-project/types@0.154.0':
     resolution: {integrity: sha512-KYOUGQFlLWR+s4QMV2Q9ko38TZm7EdO87Qm7rvZLqk/webse/cDjtyxKhg/47l0byCbs/k46LT8qc4PKjAikzA==}
 
-  '@photon-hq/auth-api@0.0.0-staging.65':
-    resolution: {integrity: sha512-BdK64MiLo0GFxDPvh1mjvLpg3l5UmLLTAseKxOlvRETfN/d7tGkThN8YYaQXK7Ec0xTPC784FcE+8jcOC3ztrg==, tarball: https://npm.pkg.github.com/download/@photon-hq/auth-api/0.0.0-staging.65/0ea7f3e88f35b014704e9e65e5a3addc4341af65}
+  '@photon-hq/auth-api@0.1.3':
+    resolution: {integrity: sha512-Iv2DeogX3DNb46CH0nDC+XagkJ8IsKfKIewUoXZMxHwOqrtNv10ivThsItvXARoIqroJikwqTvAq9s+Gi8JMvA==, tarball: https://npm.pkg.github.com/download/@photon-hq/auth-api/0.1.3/483ce22bf1703c7cf131b7c462e8426276fb0eeb}
     peerDependencies:
       hono: ^4.12.4
 
@@ -595,7 +595,7 @@ snapshots:
 
   '@oxc-project/types@0.154.0': {}
 
-  '@photon-hq/auth-api@0.0.0-staging.65(hono@4.13.13)':
+  '@photon-hq/auth-api@0.1.3(hono@4.13.13)':
     dependencies:
       hono: 4.13.13
       jose: 6.2.12
